@@ -5,5 +5,10 @@
   "max_outlier_pct": 25.0,
   "min_samples": 5,
   "remove_final_outlier_participants": true,
-  "use_incomplete_sessions": false
+  "use_incomplete_sessions": false,
+  "enrollment_total": 80,
+  "study_period_months": 14,
+  "server_failures": 7,
+  "consent_dropouts": 3,
+  "outlier_exclusions": 4
 }

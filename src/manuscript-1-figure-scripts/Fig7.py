@@ -63,16 +63,131 @@ TICK_WIDTH = 1             # Tick mark width
 
 DECIMALS_FOR_TICKS = 1     # Number of decimal places for tick labels
 AXIS_BUFFER_RATIO = 0.05   # Buffer ratio (5%) applied to each axis's range
-SUPER_TITLE = "Paired Gaze Response Times for NIH Toolbox Tasks vs PixelDOPA Games"  # Overall figure title
+SUPER_TITLE = "Paired Gaze Response Times for NIH Toolbox vs pixelDOPA"  # Overall figure title
 SUPTITLE_Y = 1.02          # Vertical position for the super title
 INFO_TEXT_Y = .95
 
 USE_RESPONSE_TIMES = False
+REQUIRE_MATCHING_NK_RULE_TYPE = True
 
 ARCHIVE_DATA = False
+FILTER_TO_DEMOGRAPHICS = True
+# When True, compute parity correlations using only the first valid session per task.
+USE_FIRST_SESSION_ONLY = True
+DEMOGRAPHICS_PATH = project_root / "data" / "demographics" / "MCEEG Demographics - 1-14-26.csv"
+DEMOGRAPHICS_PID_COL = "MC-EEG"
 ##############################################################################
 # HELPER FUNCTIONS
 ##############################################################################
+def _format_sigfig(val: float, sig: int = 2) -> str:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return "NA"
+    val = float(val)
+    if val == 0:
+        return "0"
+    return f"{val:.{sig}g}"
+
+
+def _format_r(val: float) -> str:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return "NA"
+    return f"{float(val):.2f}"
+
+
+def _format_rmse(val: float) -> str:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return "NA"
+    return f"{float(val):.3f}"
+
+
+def _format_pval(val: float) -> str:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return "NA"
+    val = float(val)
+    if val < 0.001:
+        return f"{val:.1e}"
+    return f"{val:.2g}"
+
+def _load_demographic_pids(path: Path, pid_col: str) -> set:
+    if not path.exists():
+        print(f"[WARN] Demographics file not found: {path}")
+        return set()
+    df = pd.read_csv(path)
+    if pid_col not in df.columns:
+        raise KeyError(f"Demographics column not found: {pid_col}")
+    return set(df[pid_col].astype(str).str.strip())
+
+
+def _filter_manager_by_pids(manager: GameDataManager, allowed_pids: set) -> None:
+    if not allowed_pids:
+        print("[WARN] Demographics PID set empty; skipping filter.")
+        return
+    before = len(manager.players)
+    manager.players = {pid: player for pid, player in manager.players.items() if pid in allowed_pids}
+    after = len(manager.players)
+    print(f"[INFO] Filtered to demographics PIDs: {before} -> {after}")
+
+
+def _load_demographics_df(path: Path, pid_col: str) -> pd.DataFrame:
+    if not path.exists():
+        print(f"[WARN] Demographics file not found: {path}")
+        return pd.DataFrame(columns=[pid_col, "age", "sex"])
+    df = pd.read_csv(path)
+    if pid_col not in df.columns:
+        raise KeyError(f"Demographics column not found: {pid_col}")
+    df[pid_col] = df[pid_col].astype(str).str.strip()
+    return df
+
+
+def _summarize_panel_demographics(
+    demo_df: pd.DataFrame, pid_col: str, pids: set
+) -> Dict[str, float]:
+    if demo_df.empty or not pids:
+        return {
+            "n": 0,
+            "age_min": float("nan"),
+            "age_max": float("nan"),
+            "female": 0,
+            "male": 0,
+            "unknown": 0,
+        }
+    sub = demo_df[demo_df[pid_col].isin(pids)].copy()
+    n = len(sub)
+    ages = pd.to_numeric(sub.get("age"), errors="coerce").dropna()
+    age_min = float(ages.min()) if len(ages) else float("nan")
+    age_max = float(ages.max()) if len(ages) else float("nan")
+    sex = sub.get("sex").astype(str).str.strip().str.upper()
+    female = int((sex == "F").sum())
+    male = int((sex == "M").sum())
+    unknown = int(n - female - male)
+    return {
+        "n": n,
+        "age_min": age_min,
+        "age_max": age_max,
+        "female": female,
+        "male": male,
+        "unknown": unknown,
+    }
+
+
+def _write_panel_demographics(
+    panel_demographics: Dict[str, Dict[str, float]],
+    output_dir: Path,
+    prefix: str = "panel_demographics",
+) -> None:
+    if not panel_demographics:
+        return
+    output_dir.mkdir(parents=True, exist_ok=True)
+    json_path = output_dir / f"{prefix}.json"
+    with open(json_path, "w") as f:
+        json.dump(panel_demographics, f, indent=2)
+    rows = []
+    for panel, stats in panel_demographics.items():
+        row = {"panel": panel}
+        row.update(stats)
+        rows.append(row)
+    pd.DataFrame(rows).to_csv(output_dir / f"{prefix}.csv", index=False)
+    print(f"[INFO] Panel demographics saved to {json_path}")
 def load_config(config_path: Path) -> Dict[str, Any]:
     """Load a JSON configuration file."""
     with open(config_path, "r") as f:
@@ -102,6 +217,25 @@ def _extract_trial_rt(trial, use_reaction_time: bool = USE_RESPONSE_TIMES) -> fl
             return trial.reaction_time
     else:
         return trial.reaction_time
+
+def _session_sort_key(session):
+    ts = getattr(session, "timestamp", None)
+    if ts is None:
+        return (1, None)
+    try:
+        return (0, pd.to_datetime(ts))
+    except Exception:
+        return (0, str(ts))
+
+def _get_nether_knight_rule_type(session):
+    rule_types = {
+        t.additional_info.get("info", {}).get("rule_type")
+        for t in session.trials
+    }
+    rule_types = {rt for rt in rule_types if rt is not None}
+    if len(rule_types) == 1:
+        return next(iter(rule_types))
+    return None
 
 
 def build_combined_df_from_manager(
@@ -200,10 +334,22 @@ def filter_player_game_sessions(
     all_filtered_trials = []
     session_exclusions = []
     total_raw_count = 0
+    target_rule_type = None
+
+    if game_name == "NETHER_KNIGHT" and REQUIRE_MATCHING_NK_RULE_TYPE:
+        sessions_sorted = sorted(game.sessions.values(), key=_session_sort_key)
+        for session in sessions_sorted:
+            target_rule_type = _get_nether_knight_rule_type(session)
+            if target_rule_type is not None:
+                break
 
     for session_id, session in game.sessions.items():
         session_rts_raw = []
         for t in session.trials:
+            if target_rule_type is not None:
+                trial_rule = t.additional_info.get("info", {}).get("rule_type")
+                if trial_rule != target_rule_type:
+                    continue
             rt_val = _extract_trial_rt(t)
             if np.isfinite(rt_val) and rt_val > 0:
                 session_rts_raw.append(rt_val)
@@ -335,14 +481,97 @@ def filter_rt_all_games_once(
             "Game": game_name,
             "TrialsTotal": trials_total,
             "TrialsLost": trials_lost,
-            "TrialsLostPct": f"{trial_lost_pct:.2f}",
+            "TrialsLostPct": _format_sigfig(trial_lost_pct, 2),
             "SessionsTotal": sessions_total,
             "SessionsLost": sessions_lost,
-            "SessionsLostPct": f"{session_lost_pct:.2f}",
+            "SessionsLostPct": _format_sigfig(session_lost_pct, 2),
         })
 
     summary_df = pd.DataFrame(summary_rows)
     return df_allgames_rt, summary_df
+
+
+def build_first_session_rt_wide_table(
+    manager: GameDataManager,
+    games: List[str],
+    thresholds: Dict[str, float],
+    max_excessive_rt: float,
+    max_outlier_pct: float,
+) -> pd.DataFrame:
+    df_dict = {}
+    all_pids = sorted(manager.players.keys())
+    for pid in all_pids:
+        df_dict[pid] = {}
+
+    for game_name in games:
+        threshold_g = thresholds.get(game_name, None)
+        for pid in all_pids:
+            player = manager.get_player(pid)
+            if not player:
+                df_dict[pid][f"{game_name}_RT"] = np.nan
+                continue
+            game = player.get_game(game_name)
+            if not game or not game.sessions:
+                df_dict[pid][f"{game_name}_RT"] = np.nan
+                continue
+
+            target_rule_type = None
+            if game_name == "NETHER_KNIGHT" and REQUIRE_MATCHING_NK_RULE_TYPE:
+                sessions_sorted = sorted(game.sessions.values(), key=_session_sort_key)
+                for session in sessions_sorted:
+                    target_rule_type = _get_nether_knight_rule_type(session)
+                    if target_rule_type is not None:
+                        break
+
+            first_mean = np.nan
+            sessions_sorted = sorted(game.sessions.values(), key=_session_sort_key)
+            for session in sessions_sorted:
+                session_rts_raw = []
+                for t in session.trials:
+                    if target_rule_type is not None:
+                        trial_rule = t.additional_info.get("info", {}).get("rule_type")
+                        if trial_rule != target_rule_type:
+                            continue
+                    rt_val = _extract_trial_rt(t)
+                    if np.isfinite(rt_val) and rt_val > 0:
+                        session_rts_raw.append(rt_val)
+                if len(session_rts_raw) == 0:
+                    continue
+
+                excessive_outliers = [rt for rt in session_rts_raw if rt > max_excessive_rt]
+                excessive_outlier_pct = (len(excessive_outliers) / len(session_rts_raw) * 100) if session_rts_raw else 0
+                if excessive_outlier_pct > max_outlier_pct:
+                    continue
+
+                session_rts_after_excessive = [rt for rt in session_rts_raw if rt <= max_excessive_rt]
+                if len(session_rts_after_excessive) == 0:
+                    continue
+
+                if threshold_g is not None and threshold_g > 0:
+                    threshold_outliers = [rt for rt in session_rts_after_excessive if rt > threshold_g]
+                    threshold_outlier_pct = (len(threshold_outliers) / len(session_rts_after_excessive) * 100)
+                else:
+                    threshold_outlier_pct = 0
+                if threshold_outlier_pct > max_outlier_pct:
+                    continue
+
+                session_rts_final = [rt for rt in session_rts_after_excessive if rt <= threshold_g]
+                if len(session_rts_final) == 0:
+                    continue
+
+                first_mean = np.nanmean(session_rts_final)
+                break
+
+            df_dict[pid][f"{game_name}_RT"] = first_mean
+
+    columns = ["PID"] + [f"{g}_RT" for g in games]
+    rows = []
+    for pid, val_map in df_dict.items():
+        row = {"PID": pid}
+        for c in columns[1:]:
+            row[c] = val_map.get(c, np.nan)
+        rows.append(row)
+    return pd.DataFrame(rows, columns=columns)
 
 
 def build_accuracy_wide_table(
@@ -569,10 +798,10 @@ def create_1x3_scatterplot_rt_pairs(
             bf_val = np.nan
         rmse = np.sqrt(np.mean((y_arr - model.fittedvalues) ** 2)) / n_val  # NRMSE adjusted for n
         annotation = (
-            f"r = {r_val:.3f}\n"
-            f"p = {p_val:.1e}\n"
-            f"BF = {bf_val:.2f}\n"
-            f"RMSE = {rmse:.3f}\n"
+            f"r = {_format_r(r_val)}\n"
+            f"p = {_format_pval(p_val)}\n"
+            f"BF = {_format_sigfig(bf_val, 2)}\n"
+            f"RMSE = {_format_rmse(rmse)}\n"
             f"n = {n_val}"
         )
         ax.text(
@@ -626,6 +855,9 @@ def main():
 
     print("Loading merged GameDataManager from pickle...")
     manager = GameDataManager.load_from_pickle(data_dir / "structures" / "merged_structure.pkl")
+    if FILTER_TO_DEMOGRAPHICS:
+        demo_pids = _load_demographic_pids(DEMOGRAPHICS_PATH, DEMOGRAPHICS_PID_COL)
+        _filter_manager_by_pids(manager, demo_pids)
 
     if ARCHIVE_DATA:
         # Archive the raw imported data (pickle) with a timestamp.
@@ -659,19 +891,36 @@ def main():
     all_games = nih_tasks + mc_tasks
 
     # 3) Filter RT at the trial level for these tasks
-    df_allgames_rt, summary_df = filter_rt_all_games_once(
-        manager=manager,
-        combined_df=combined_df,
-        games=all_games,
-        mad_multiplier=trial_mad_multiplier,
-        max_excessive_rt=max_excessive_rt,
-        max_outlier_pct=max_outlier_pct,
-    )
+    if USE_FIRST_SESSION_ONLY:
+        thresholds = compute_thresholds_for_games(
+            manager=manager,
+            games=all_games,
+            max_excessive_rt=max_excessive_rt,
+            mad_multiplier=trial_mad_multiplier,
+        )
+        df_allgames_rt = build_first_session_rt_wide_table(
+            manager=manager,
+            games=all_games,
+            thresholds=thresholds,
+            max_excessive_rt=max_excessive_rt,
+            max_outlier_pct=max_outlier_pct,
+        )
+        summary_df = pd.DataFrame()
+        print("[INFO] Using first valid session per task (no trial-cap).")
+    else:
+        df_allgames_rt, summary_df = filter_rt_all_games_once(
+            manager=manager,
+            combined_df=combined_df,
+            games=all_games,
+            mad_multiplier=trial_mad_multiplier,
+            max_excessive_rt=max_excessive_rt,
+            max_outlier_pct=max_outlier_pct,
+        )
 
-    # Save summary CSV about lost trials/sessions
-    summary_csv_path = final_plots_dir / "lost_trials_sessions_summary.csv"
-    summary_df.to_csv(summary_csv_path, index=False)
-    print(f"[INFO] Lost Trials/Sessions summary saved to {summary_csv_path}")
+        # Save summary CSV about lost trials/sessions
+        summary_csv_path = final_plots_dir / "lost_trials_sessions_summary.csv"
+        summary_df.to_csv(summary_csv_path, index=False)
+        print(f"[INFO] Lost Trials/Sessions summary saved to {summary_csv_path}")
 
     # 4) Build accuracy wide table and merge with RT table
     df_allgames_acc = build_accuracy_wide_table(combined_df=combined_df, games=all_games)
@@ -680,6 +929,32 @@ def main():
     # 5) Optionally perform participant-level outlier removal
     if remove_final_outlier_participants:
         df_wide_all = do_final_value_exclusion(df_wide_all, mad_multiplier=mean_mad_multiplier)
+
+    # Panel-level demographics (one per NIH–MC pair)
+    demo_df = _load_demographics_df(DEMOGRAPHICS_PATH, DEMOGRAPHICS_PID_COL)
+    panel_demographics = {}
+    figure_pids = set()
+    for nih_task, mc_task in zip(nih_tasks, mc_tasks):
+        x_col = f"{nih_task}_RT"
+        y_col = f"{mc_task}_RT"
+        sub_df = df_wide_all.dropna(subset=[x_col, y_col]).copy()
+        panel_key = f"{nih_task}__{mc_task}"
+        panel_pids = set(sub_df["PID"].astype(str))
+        panel_demographics[panel_key] = _summarize_panel_demographics(
+            demo_df,
+            DEMOGRAPHICS_PID_COL,
+            panel_pids,
+        )
+        figure_pids.update(panel_pids)
+    _write_panel_demographics(panel_demographics, final_plots_dir)
+    figure_demographics = {
+        "Fig7": _summarize_panel_demographics(
+            demo_df, DEMOGRAPHICS_PID_COL, figure_pids
+        )
+    }
+    _write_panel_demographics(
+        figure_demographics, final_plots_dir, prefix="figure_demographics"
+    )
 
     if ARCHIVE_DATA:
         # Archive the filtered data (CSV) with a timestamp.
